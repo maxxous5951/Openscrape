@@ -1,0 +1,1178 @@
+diff --git a/OpenScrape/BatchFonts.cpp b/OpenScrape/BatchFonts.cpp
+index 93eafca..6ce5493 100644
+--- a/OpenScrape/BatchFonts.cpp
++++ b/OpenScrape/BatchFonts.cpp
+@@ -26,6 +26,8 @@
+ #include "OpenScrapeDoc.h"
+ #include "..\CTablemap\CTablemap.h"
+ #include "..\CTransform\CTransform.h"
++#include "..\Shared\IniSettings\IniSettings.h"
++#include "FontSuggest.h"
+ 
+ typedef std::pair<int, std::string> TGlyphKey;
+ typedef std::map<TGlyphKey, SBatchGlyph> TGlyphMap;
+@@ -412,6 +414,49 @@ bool MakeGlyphPart(const SBatchGlyph &whole, int first, int last, SBatchGlyph *p
+ 	return true;
+ }
+ 
++// ---------------------------------------------------------------------------
++// Suggestion from font files: settings (ini-file of OpenScrape, section BatchFonts)
++// ---------------------------------------------------------------------------
++
++bool g_ttf_enabled = false;
++int g_ttf_min_score = 85;
++bool g_ttf_settings_loaded = false;
++
++std::string BatchIniFile() {
++	return OpenHoldemIni::IniFilePath("OpenScrape");
++}
++
++// Once per run of OpenScrape: the list of font files is remembered between runs
++void LoadTtfSettings() {
++	if (g_ttf_settings_loaded) return;
++	g_ttf_settings_loaded = true;
++	const std::string file = BatchIniFile();
++	g_ttf_enabled = OpenHoldemIni::ReadInt(file, "BatchFonts", "ttf_enabled", 0) != 0;
++	g_ttf_min_score = std::max(0, std::min(100, OpenHoldemIni::ReadInt(file, "BatchFonts", "ttf_min_score", 85)));
++	const int count = std::max(0, std::min(64, OpenHoldemIni::ReadInt(file, "BatchFonts", "ttf_count", 0)));
++	std::vector<std::string> paths;
++	for (int i = 0; i < count; ++i) {
++		char key[32];
++		sprintf_s(key, sizeof(key), "ttf_%d", i);
++		const std::string path = OpenHoldemIni::ReadString(file, "BatchFonts", key, "");
++		if (!path.empty()) paths.push_back(path);
++	}
++	if (!paths.empty()) FontSuggest().LoadFiles(paths, NULL);
++}
++
++void SaveTtfSettings() {
++	const std::string file = BatchIniFile();
++	OpenHoldemIni::WriteInt(file, "BatchFonts", "ttf_enabled", g_ttf_enabled ? 1 : 0);
++	OpenHoldemIni::WriteInt(file, "BatchFonts", "ttf_min_score", g_ttf_min_score);
++	const std::vector<std::string> &paths = FontSuggest().RequestedFiles();
++	OpenHoldemIni::WriteInt(file, "BatchFonts", "ttf_count", (int)paths.size());
++	for (size_t i = 0; i < paths.size(); ++i) {
++		char key[32];
++		sprintf_s(key, sizeof(key), "ttf_%d", (int)i);
++		OpenHoldemIni::WriteString(file, "BatchFonts", key, paths[i].c_str());
++	}
++}
++
+ }  // namespace
+ 
+ int CBatchFonts::ScanFolder(const CString &folder, std::vector<SBatchGlyph> *glyphs,
+@@ -512,7 +557,8 @@ IMPLEMENT_DYNAMIC(CDlgBatchFonts, CDialog)
+ 
+ CDlgBatchFonts::CDlgBatchFonts(CWnd *parent)
+ 	: CDialog(CDlgBatchFonts::IDD, parent), image_count(0), _current(0), _cut(0),
+-	_ocr_enabled(false), _ocr_preset(0), _ocr_threshold(100), _ocr_min_confidence(70) {
++	_ocr_enabled(false), _ocr_preset(0), _ocr_threshold(100), _ocr_min_confidence(70),
++	_ttf_enabled(false), _ttf_min_score(85), _ttf_last_valid(false), _ttf_last_glyph(-1) {
+ }
+ 
+ CDlgBatchFonts::~CDlgBatchFonts() {
+@@ -536,6 +582,9 @@ BEGIN_MESSAGE_MAP(CDlgBatchFonts, CDialog)
+ 	ON_CBN_SELCHANGE(IDC_BATCH_OCR_PRESET, &CDlgBatchFonts::OnCbnSelchangeOcrPreset)
+ 	ON_EN_KILLFOCUS(IDC_BATCH_OCR_THRESHOLD, &CDlgBatchFonts::OnEnKillfocusOcrOption)
+ 	ON_EN_KILLFOCUS(IDC_BATCH_OCR_MINCONF, &CDlgBatchFonts::OnEnKillfocusOcrOption)
++	ON_BN_CLICKED(IDC_BATCH_TTF_ENABLE, &CDlgBatchFonts::OnBnClickedTtfEnable)
++	ON_BN_CLICKED(IDC_BATCH_TTF_FILES, &CDlgBatchFonts::OnBnClickedTtfFiles)
++	ON_EN_KILLFOCUS(IDC_BATCH_TTF_MINSCORE, &CDlgBatchFonts::OnEnKillfocusTtfOption)
+ END_MESSAGE_MAP()
+ 
+ int CDlgBatchFonts::AssignedCount() const {
+@@ -564,6 +613,12 @@ BOOL CDlgBatchFonts::OnInitDialog() {
+ 	SetDlgItemInt(IDC_BATCH_OCR_THRESHOLD, g_ocr_threshold, FALSE);
+ 	SetDlgItemInt(IDC_BATCH_OCR_MINCONF, g_ocr_min_confidence, FALSE);
+ 	ReadOcrOptions();
++	// Font suggestion options (the font files are remembered between runs)
++	LoadTtfSettings();
++	CheckDlgButton(IDC_BATCH_TTF_ENABLE, (g_ttf_enabled && FontSuggest().FontCount() > 0) ? BST_CHECKED : BST_UNCHECKED);
++	SetDlgItemInt(IDC_BATCH_TTF_MINSCORE, g_ttf_min_score, FALSE);
++	UpdateTtfInfo();
++	ReadTtfOptions();
+ 	_current = 0;
+ 	ShowGlyph();
+ 	return FALSE;	// we set the focus ourselves
+@@ -613,6 +668,7 @@ void CDlgBatchFonts::ShowGlyph(bool only_redraw) {
+ 	_character.SetFocus();		// so that the arrow keys and Space keep working
+ 	if (only_redraw) return;
+ 
++	SetDlgItemText(IDC_BATCH_TTF_RESULT, "");
+ 	// Prefill when coming back to an already typed character
+ 	CString typed = "";
+ 	if (glyph.assigned) typed.Format("%c", glyph.font.ch);
+@@ -626,7 +682,7 @@ void CDlgBatchFonts::ShowGlyph(bool only_redraw) {
+ 		SetDlgItemText(IDC_BATCH_OCR_RESULT, erased);
+ 		return;
+ 	}
+-	if (SuggestFromOcr()) ShowGlyph(true);		// a cut was suggested: show it
++	if (SuggestAll()) ShowGlyph(true);		// a cut was suggested: show it
+ }
+ 
+ // Touching characters come as one single glyph. Left/Right move the cut,
+@@ -707,7 +763,7 @@ void CDlgBatchFonts::ReadOcrOptions() {
+ 
+ // Reads the region of the current glyph (once per region image) and, if the OCR
+ // is on, prefills the character. It never accepts anything by itself.
+-bool CDlgBatchFonts::SuggestFromOcr() {
++bool CDlgBatchFonts::SuggestFromOcr(bool font_prefilled) {
+ 	SetDlgItemText(IDC_BATCH_OCR_RESULT, "");
+ 	if (!_ocr_enabled || _current < 0 || _current >= (int)glyphs.size()) return false;
+ 	const SBatchGlyph &glyph = glyphs[_current];
+@@ -728,6 +784,7 @@ bool CDlgBatchFonts::SuggestFromOcr() {
+ 		info += " - below minimum, not used";
+ 		prefill = false;
+ 	}
++	if (prefill && font_prefilled) prefill = false;		// the font suggestion has priority
+ 	SetDlgItemText(IDC_BATCH_OCR_RESULT, info);
+ 	if (prefill) {
+ 		const char text[2] = { suggestion.ch, 0 };
+@@ -735,7 +792,7 @@ bool CDlgBatchFonts::SuggestFromOcr() {
+ 		_character.SetSel(0, -1);
+ 	}
+ 	_character.SetFocus();
+-	if (suggestion.cut > 0) {
++	if (suggestion.cut > 0 && !font_prefilled) {
+ 		_cut = suggestion.cut;
+ 		return true;
+ 	}
+@@ -745,7 +802,7 @@ bool CDlgBatchFonts::SuggestFromOcr() {
+ void CDlgBatchFonts::OcrOptionsChanged() {
+ 	ReadOcrOptions();
+ 	_ocr_cache.clear();
+-	if (SuggestFromOcr()) ShowGlyph(true);
++	if (SuggestAll()) ShowGlyph(true);
+ 	_character.SetFocus();
+ }
+ 
+@@ -756,9 +813,137 @@ void CDlgBatchFonts::OnEnKillfocusOcrOption() {
+ 	ReadOcrOptions();
+ 	if (old_threshold != _ocr_threshold) {
+ 		_ocr_cache.clear();
+-		if (SuggestFromOcr()) ShowGlyph(true);
++		if (SuggestAll()) ShowGlyph(true);
+ 	} else if (old_confidence != _ocr_min_confidence) {
+-		if (SuggestFromOcr()) ShowGlyph(true);
++		if (SuggestAll()) ShowGlyph(true);
++	}
++}
++
++// ---------------------------------------------------------------------------
++// Suggestion from the font files (ttf / otf) of the poker client
++// ---------------------------------------------------------------------------
++
++void CDlgBatchFonts::ReadTtfOptions() {
++	_ttf_enabled = IsDlgButtonChecked(IDC_BATCH_TTF_ENABLE) == BST_CHECKED;
++	_ttf_min_score = std::max(0, std::min(100, (int)GetDlgItemInt(IDC_BATCH_TTF_MINSCORE, NULL, FALSE)));
++	g_ttf_enabled = _ttf_enabled;
++	g_ttf_min_score = _ttf_min_score;
++}
++
++void CDlgBatchFonts::UpdateTtfInfo() {
++	const int count = FontSuggest().FontCount();
++	const int requested = (int)FontSuggest().RequestedFiles().size();
++	CString text;
++	if (requested == 0) text = "no font";
++	else if (count == requested) text.Format("%d font%s", count, count == 1 ? "" : "s");
++	else text.Format("%d of %d", count, requested);
++	SetDlgItemText(IDC_BATCH_TTF_INFO, text);
++}
++
++// One file dialog, all the fonts of the table can be selected at once
++void CDlgBatchFonts::ChooseTtfFiles() {
++	CFileDialog dialog(TRUE, NULL, NULL, OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY,
++		"Font files (*.ttf;*.otf)|*.ttf;*.otf|All files (*.*)|*.*||", this);
++	std::vector<char> buffer(1 << 16, 0);
++	dialog.m_ofn.lpstrFile = &buffer[0];
++	dialog.m_ofn.nMaxFile = (DWORD)buffer.size();
++	dialog.m_ofn.lpstrTitle = "Font files of the poker client (select all of them)";
++	if (dialog.DoModal() != IDOK) return;
++	std::vector<std::string> paths;
++	for (POSITION position = dialog.GetStartPosition(); position != NULL; ) {
++		const CString path = dialog.GetNextPathName(position);
++		paths.push_back(std::string((LPCSTR)path));
++	}
++	if (paths.empty()) return;
++	std::string report;
++	{
++		CWaitCursor wait;
++		FontSuggest().LoadFiles(paths, &report);
++	}
++	UpdateTtfInfo();
++	SaveTtfSettings();
++	CString text;
++	text.Format("%d of %d font file(s) can be used:\n\n%s", FontSuggest().FontCount(), (int)paths.size(), report.c_str());
++	AfxMessageBox(text, FontSuggest().FontCount() > 0 ? MB_ICONINFORMATION : MB_ICONWARNING);
++}
++
++// Compares the glyph with the characters of the font files and prefills the
++// character if the match is good and clear. It never accepts anything by itself.
++bool CDlgBatchFonts::SuggestFromFonts() {
++	SetDlgItemText(IDC_BATCH_TTF_RESULT, "");
++	_ttf_last_valid = false;
++	if (!_ttf_enabled || _current < 0 || _current >= (int)glyphs.size()) return false;
++	const SBatchGlyph &glyph = glyphs[_current];
++	if (glyph.assigned) return false;
++	if (FontSuggest().FontCount() == 0) {
++		SetDlgItemText(IDC_BATCH_TTF_RESULT, "Fonts: no usable font file - click \"Fonts...\"");
++		return false;
++	}
++	const bool numeric = !WhitelistForRegion(glyph.example_region).empty();
++	_ttf_last = FontSuggest().Match(glyph.font.x, glyph.font.x_count, numeric, glyph.group);
++	if (!_ttf_last.found) {
++		SetDlgItemText(IDC_BATCH_TTF_RESULT, "Fonts: no similar character (glued characters, or another font?)");
++		return false;
++	}
++	_ttf_last_valid = true;
++	_ttf_last_glyph = _current;
++	const int percent = (int)(_ttf_last.score * 100.0 + 0.5);
++	CString info;
++	bool prefill = false;
++	if (percent < _ttf_min_score) {
++		info.Format("Fonts: '%c'  (%d %%, %s) - below minimum, not used",
++			_ttf_last.ch, percent, _ttf_last.description.c_str());
++	} else if (_ttf_last.ambiguous) {
++		info.Format("Fonts: '%c' %d %% or '%c' %d %% - look-alikes, check the picture",
++			_ttf_last.ch, percent, _ttf_last.runner_up_ch, (int)(_ttf_last.runner_up * 100.0 + 0.5));
++	} else {
++		info.Format("Fonts: '%c'  (%d %%, %s)", _ttf_last.ch, percent, _ttf_last.description.c_str());
++		prefill = true;
++	}
++	SetDlgItemText(IDC_BATCH_TTF_RESULT, info);
++	if (prefill) {
++		const char text[2] = { _ttf_last.ch, 0 };
++		_character.SetWindowText(text);
++		_character.SetSel(0, -1);
++	}
++	_character.SetFocus();
++	return prefill;
++}
++
++// Fonts first; the OCR then only adds its own reading (and a cut for glued characters)
++bool CDlgBatchFonts::SuggestAll() {
++	const bool font_prefilled = SuggestFromFonts();
++	return SuggestFromOcr(font_prefilled);
++}
++
++void CDlgBatchFonts::TtfOptionsChanged() {
++	ReadTtfOptions();
++	SaveTtfSettings();
++	if (SuggestAll()) ShowGlyph(true);
++	_character.SetFocus();
++}
++
++void CDlgBatchFonts::OnBnClickedTtfEnable() {
++	ReadTtfOptions();
++	if (_ttf_enabled && FontSuggest().FontCount() == 0) {
++		ChooseTtfFiles();
++		if (FontSuggest().FontCount() == 0) CheckDlgButton(IDC_BATCH_TTF_ENABLE, BST_UNCHECKED);
++	}
++	TtfOptionsChanged();
++}
++
++void CDlgBatchFonts::OnBnClickedTtfFiles() {
++	ChooseTtfFiles();
++	if (FontSuggest().FontCount() > 0) CheckDlgButton(IDC_BATCH_TTF_ENABLE, BST_CHECKED);
++	TtfOptionsChanged();
++}
++
++void CDlgBatchFonts::OnEnKillfocusTtfOption() {
++	const int old_score = _ttf_min_score;
++	ReadTtfOptions();
++	if (old_score != _ttf_min_score) {
++		SaveTtfSettings();
++		if (SuggestAll()) ShowGlyph(true);
+ 	}
+ }
+ 
+@@ -792,6 +977,10 @@ void CDlgBatchFonts::OnOK() {
+ 		OcrOptionsChanged();
+ 		return;
+ 	}
++	if (focus != NULL && focus->GetSafeHwnd() == GetDlgItem(IDC_BATCH_TTF_MINSCORE)->GetSafeHwnd()) {
++		TtfOptionsChanged();
++		return;
++	}
+ 	CString typed;
+ 	_character.GetWindowText(typed);
+ 	if (typed.GetLength() != 1) {
+@@ -801,6 +990,17 @@ void CDlgBatchFonts::OnOK() {
+ 	}
+ 	SBatchGlyph &glyph = glyphs[_current];
+ 	glyph.font.ch = typed.GetAt(0);
++	// The user agrees with one of the font suggestions: the font and size of it
++	// are the better guess for the following characters of this font group.
++	if (_ttf_last_valid && _ttf_last_glyph == _current) {
++		for (size_t i = 0; i < _ttf_last.top.size(); ++i) {
++			const SFontChoice &choice = _ttf_last.top[i];
++			if (choice.ch == glyph.font.ch && choice.score * 100.0 >= _ttf_min_score - 10) {
++				FontSuggest().Vote(glyph.group, choice.style_id);
++				break;
++			}
++		}
++	}
+ 	glyph.assigned = true;
+ 	glyph.skipped = false;
+ 	glyph.previous_ch = 0;
+diff --git a/OpenScrape/BatchFonts.h b/OpenScrape/BatchFonts.h
+index 89ca60d..3f05e26 100644
+--- a/OpenScrape/BatchFonts.h
++++ b/OpenScrape/BatchFonts.h
+@@ -24,6 +24,7 @@
+ #include "afxwin.h"
+ #include "resource.h"
+ #include "..\CTablemap\CTablemap.h"
++#include "FontSuggest.h"
+ 
+ // One kind of unknown character (identified by font group + hexmash)
+ struct SBatchGlyph {
+@@ -89,6 +90,9 @@ protected:
+ 	afx_msg void OnBnClickedOcrEnable();
+ 	afx_msg void OnCbnSelchangeOcrPreset();
+ 	afx_msg void OnEnKillfocusOcrOption();
++	afx_msg void OnBnClickedTtfEnable();
++	afx_msg void OnBnClickedTtfFiles();
++	afx_msg void OnEnKillfocusTtfOption();
+ 	afx_msg void OnDrawItem(int control_id, LPDRAWITEMSTRUCT draw_item);
+ 	DECLARE_MESSAGE_MAP()
+ 
+@@ -97,8 +101,15 @@ private:
+ 	void MoveCut(int delta);
+ 	void SplitAtCut();
+ 	void ReadOcrOptions();
+-	bool SuggestFromOcr();		// true if it suggests a cut
++	bool SuggestFromOcr(bool font_prefilled = false);		// true if it suggests a cut
+ 	void OcrOptionsChanged();
++	// Suggestion from the font files (ttf / otf) of the poker client
++	void ReadTtfOptions();
++	bool SuggestFromFonts();	// true if it prefilled the character
++	bool SuggestAll();			// fonts first, then OCR; true if a cut was suggested
++	void ChooseTtfFiles();
++	void UpdateTtfInfo();
++	void TtfOptionsChanged();
+ 	void NextGlyph();
+ 	bool ConfirmFinish();
+ 
+@@ -109,6 +120,11 @@ private:
+ 	int			_ocr_threshold;
+ 	int			_ocr_min_confidence;
+ 	std::map<HBITMAP__*, SBatchOcrResult>	_ocr_cache;	// one reading per region image
++	bool		_ttf_enabled;
++	int			_ttf_min_score;			// percent
++	SFontMatch	_ttf_last;				// suggestion for the glyph that is shown
++	bool		_ttf_last_valid;		// good enough to learn from
++	int			_ttf_last_glyph;
+ 	CEdit		_character;
+ 	CEdit		_pixels;
+ 	CStatic		_info;
+diff --git a/OpenScrape/FontSuggest.cpp b/OpenScrape/FontSuggest.cpp
+new file mode 100644
+index 0000000..7eec658
+--- /dev/null
++++ b/OpenScrape/FontSuggest.cpp
+@@ -0,0 +1,578 @@
++//******************************************************************************
++//
++// This file is part of the OpenHoldem project
++//    Source code:           https://github.com/OpenHoldem/openholdembot/
++//    Forums:                http://www.maxinmontreal.com/forums/index.php
++//    Licensed under GPL v3: http://www.gnu.org/licenses/gpl.html
++//
++//******************************************************************************
++//
++// Purpose: Suggests the character of an unknown glyph from font files,
++//   see FontSuggest.h
++//
++//******************************************************************************
++
++#include "stdafx.h"
++#include "FontSuggest.h"
++
++#include <algorithm>
++#include <functional>
++#include <math.h>
++#include <stdio.h>
++#include <ctype.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++
++namespace {
++
++const int kMinPixelSize = 6;
++const int kMaxPixelSize = 44;
++const int kMaxGlyphSide = 31;			// MAX_SINGLE_CHAR_WIDTH, a column has 32 bits
++
++// Renderings of one character: 0 = aliased, 1..3 = anti-aliased with the pixel
++// set when at least 25 / 50 / 75 % of it is covered. Which one is right depends
++// on the client and on the colour thresholds of the transform of the region.
++const int kVariantsPerSize = 4;
++const int kSmoothThreshold[kVariantsPerSize] = { 128, 64, 128, 192 };
++
++int PopCount(unsigned int v) {
++	v = v - ((v >> 1) & 0x55555555u);
++	v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
++	return (int)((((v + (v >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
++}
++
++unsigned ReadBE16(const unsigned char *p) {
++	return ((unsigned)p[0] << 8) | (unsigned)p[1];
++}
++
++unsigned ReadBE32(const unsigned char *p) {
++	return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | (unsigned)p[3];
++}
++
++std::wstring ToWide(const std::string &ansi) {
++	if (ansi.empty()) return std::wstring();
++	const int length = ::MultiByteToWideChar(CP_ACP, 0, ansi.c_str(), (int)ansi.size(), NULL, 0);
++	if (length <= 0) return std::wstring();
++	std::wstring wide((size_t)length, L'\0');
++	::MultiByteToWideChar(CP_ACP, 0, ansi.c_str(), (int)ansi.size(), &wide[0], length);
++	return wide;
++}
++
++std::string ToAnsi(const std::wstring &wide) {
++	if (wide.empty()) return std::string();
++	const int length = ::WideCharToMultiByte(CP_ACP, 0, wide.c_str(), (int)wide.size(), NULL, 0, NULL, NULL);
++	if (length <= 0) return std::string();
++	std::string ansi((size_t)length, '\0');
++	::WideCharToMultiByte(CP_ACP, 0, wide.c_str(), (int)wide.size(), &ansi[0], length, NULL, NULL);
++	return ansi;
++}
++
++std::string FileTitle(const std::string &path) {
++	size_t start = path.find_last_of("\\/");
++	start = (start == std::string::npos) ? 0 : start + 1;
++	std::string name = path.substr(start);
++	const size_t dot = name.find_last_of('.');
++	if (dot != std::string::npos && dot > 0) name.erase(dot);
++	return name;
++}
++
++bool ReadWholeFile(const std::string &path, std::vector<unsigned char> *data) {
++	const std::wstring wide_path = ToWide(path);
++	HANDLE file = ::CreateFileW(wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
++		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++	if (file == INVALID_HANDLE_VALUE) return false;
++	LARGE_INTEGER size;
++	size.QuadPart = 0;
++	bool ok = false;
++	if (::GetFileSizeEx(file, &size) && size.QuadPart >= 16 && size.QuadPart <= (LONGLONG)(128 * 1024 * 1024)) {
++		data->assign((size_t)size.QuadPart, 0);
++		size_t done = 0;
++		ok = true;
++		while (done < data->size()) {
++			DWORD got = 0;
++			const DWORD want = (DWORD)std::min<size_t>(data->size() - done, 16 * 1024 * 1024);
++			if (!::ReadFile(file, &(*data)[done], want, &got, NULL) || got == 0) { ok = false; break; }
++			done += got;
++		}
++	}
++	::CloseHandle(file);
++	return ok;
++}
++
++// Family and style of a ttf / otf / ttc file (name table, name ids 1 and 2),
++// the names GDI knows the font by.
++bool ReadFontNames(const std::string &path, std::wstring *family, std::wstring *style) {
++	std::vector<unsigned char> data;
++	if (!ReadWholeFile(path, &data)) return false;
++	size_t base = 0;
++	if (memcmp(&data[0], "ttcf", 4) == 0) {		// collection: the first font
++		base = ReadBE32(&data[12]);
++		if (base + 12 > data.size()) return false;
++	}
++	const unsigned table_count = ReadBE16(&data[base + 4]);
++	size_t name_offset = 0;
++	for (unsigned i = 0; i < table_count; ++i) {
++		const size_t record = base + 12 + 16 * (size_t)i;
++		if (record + 16 > data.size()) return false;
++		if (memcmp(&data[record], "name", 4) == 0) {
++			name_offset = ReadBE32(&data[record + 8]);
++			break;
++		}
++	}
++	if (name_offset == 0 || name_offset + 6 > data.size()) return false;
++	const unsigned record_count = ReadBE16(&data[name_offset + 2]);
++	const size_t string_base = name_offset + ReadBE16(&data[name_offset + 4]);
++
++	for (int pass = 0; pass < 2; ++pass) {
++		const unsigned wanted_id = (pass == 0) ? 1u : 2u;
++		std::wstring *target = (pass == 0) ? family : style;
++		int best_rank = -1;
++		for (unsigned i = 0; i < record_count; ++i) {
++			const size_t record = name_offset + 6 + 12 * (size_t)i;
++			if (record + 12 > data.size()) break;
++			const unsigned platform = ReadBE16(&data[record]);
++			const unsigned language = ReadBE16(&data[record + 4]);
++			const unsigned id = ReadBE16(&data[record + 6]);
++			const unsigned length = ReadBE16(&data[record + 8]);
++			const unsigned offset = ReadBE16(&data[record + 10]);
++			if (id != wanted_id || length == 0) continue;
++			const size_t start = string_base + offset;
++			if (start + length > data.size()) continue;
++			int rank = -1;		// Windows English > Windows > Unicode > Macintosh
++			if (platform == 3) rank = (language == 0x0409) ? 3 : 2;
++			else if (platform == 0) rank = 1;
++			else if (platform == 1) rank = 0;
++			if (rank <= best_rank) continue;
++			std::wstring text;
++			if (platform == 1) {
++				for (unsigned k = 0; k < length; ++k) text.push_back((wchar_t)data[start + k]);
++			} else {
++				for (unsigned k = 0; k + 1 < length; k += 2) text.push_back((wchar_t)ReadBE16(&data[start + k]));
++			}
++			best_rank = rank;
++			*target = text;
++		}
++		if (pass == 0 && best_rank < 0) return false;
++		if (pass == 1 && best_rank < 0) style->clear();
++	}
++	return !family->empty();
++}
++
++bool ContainsNoCase(const std::wstring &text, const wchar_t *needle) {
++	std::wstring lower = text;
++	for (size_t i = 0; i < lower.size(); ++i) lower[i] = (wchar_t)::towlower(lower[i]);
++	return lower.find(needle) != std::wstring::npos;
++}
++
++HFONT MakeFont(const std::wstring &family, bool bold, bool italic, int pixel_size, bool smooth) {
++	LOGFONTW lf;
++	ZeroMemory(&lf, sizeof(lf));
++	lf.lfHeight = -pixel_size;
++	lf.lfWeight = bold ? FW_BOLD : FW_NORMAL;
++	lf.lfItalic = italic ? TRUE : FALSE;
++	lf.lfCharSet = DEFAULT_CHARSET;
++	lf.lfOutPrecision = OUT_TT_ONLY_PRECIS;
++	lf.lfClipPrecision = CLIP_DEFAULT_PRECIS;
++	lf.lfQuality = smooth ? ANTIALIASED_QUALITY : NONANTIALIASED_QUALITY;
++	lf.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
++	wcsncpy_s(lf.lfFaceName, LF_FACESIZE, family.c_str(), _TRUNCATE);
++	return ::CreateFontIndirectW(&lf);
++}
++
++void RenderChar(HDC dc, HFONT font, wchar_t wide, void *bits, size_t bytes) {
++	::SelectObject(dc, font);
++	memset(bits, 0xFF, bytes);						// white
++	::TextOutW(dc, 6, 4, &wide, 1);					// black
++	::GdiFlush();
++}
++
++// Black text on white (32 bit pixels) -> columns of the glyph, same representation
++// as the fonts of the tablemap: bit 0 = lowest row of the glyph, no empty edges.
++bool ExtractGlyph(const unsigned char *bits, int cell_width, int cell_height, int threshold,
++	std::vector<unsigned int> *columns, int *width, int *height) {
++	int x_min = cell_width, x_max = -1, y_min = cell_height, y_max = -1;
++	for (int y = 0; y < cell_height; ++y) {
++		const unsigned char *row = bits + (size_t)y * cell_width * 4;
++		for (int x = 0; x < cell_width; ++x) {
++			const unsigned char *p = row + (size_t)x * 4;
++			const int coverage = 255 - (p[0] + p[1] + p[2]) / 3;
++			if (coverage >= threshold) {
++				if (x < x_min) x_min = x;
++				if (x > x_max) x_max = x;
++				if (y < y_min) y_min = y;
++				if (y > y_max) y_max = y;
++			}
++		}
++	}
++	if (x_max < 0) return false;
++	*width = x_max - x_min + 1;
++	*height = y_max - y_min + 1;
++	if (*width > kMaxGlyphSide || *height > kMaxGlyphSide) return false;
++	columns->assign((size_t)*width, 0u);
++	for (int y = y_min; y <= y_max; ++y) {
++		const unsigned char *row = bits + (size_t)y * cell_width * 4;
++		for (int x = x_min; x <= x_max; ++x) {
++			const unsigned char *p = row + (size_t)x * 4;
++			const int coverage = 255 - (p[0] + p[1] + p[2]) / 3;
++			if (coverage >= threshold) (*columns)[(size_t)(x - x_min)] |= (1u << (y_max - y));
++		}
++	}
++	return true;
++}
++
++// true if this shape was not yet seen for this character at this size
++bool IsNewShape(std::vector<std::vector<unsigned int> > *seen, int width, int height,
++	const std::vector<unsigned int> &columns) {
++	std::vector<unsigned int> key;
++	key.push_back((unsigned)width);
++	key.push_back((unsigned)height);
++	key.insert(key.end(), columns.begin(), columns.end());
++	for (size_t i = 0; i < seen->size(); ++i) {
++		if ((*seen)[i] == key) return false;
++	}
++	seen->push_back(key);
++	return true;
++}
++
++// Overlap of two glyphs (pixels in both / pixels in one of them),
++// the second one shifted by dx columns and dy rows.
++double Overlap(const unsigned int *a, int a_width, const unsigned int *b, int b_width, int dx, int dy) {
++	int inter = 0, uni = 0;
++	const int first = std::min(0, dx);
++	const int last = std::max(a_width, b_width + dx);
++	for (int i = first; i < last; ++i) {
++		const unsigned int u = (i >= 0 && i < a_width) ? a[i] : 0u;
++		const int j = i - dx;
++		unsigned int c = (j >= 0 && j < b_width) ? b[j] : 0u;
++		if (dy > 0) c <<= dy;
++		else if (dy < 0) c >>= -dy;
++		inter += PopCount(u & c);
++		uni += PopCount(u | c);
++	}
++	return uni > 0 ? (double)inter / (double)uni : 0.0;
++}
++
++bool IsNumericChar(char ch) {
++	const unsigned char u = (unsigned char)ch;
++	return (ch >= '0' && ch <= '9') || ch == '.' || ch == ',' || ch == '$' || ch == '-'
++		|| u == 0x80 || u == 0xA3;		// euro and pound of the Western code page
++}
++
++// Characters that only differ by their size or by tiny details. Without a baseline
++// the shape alone can't tell them apart, so a close runner-up of this kind
++// makes the suggestion "ambiguous" (shown, but not prefilled).
++bool AreLookalikes(char a, char b) {
++	if (a == b) return false;
++	if (tolower((unsigned char)a) == tolower((unsigned char)b)) return true;		// o O, c C ...
++	static const char *k_groups[] = { "0Oo", "1lIi|!", "5Ss", "2Zz", "8B", "6bG", "9gq", ",.;:", "-_",
++		"uUvV", "wW", "xX", "yY", "kK", "pP", "mM", "nh", "fF", "tT", "jJ" };
++	for (size_t i = 0; i < sizeof(k_groups) / sizeof(k_groups[0]); ++i) {
++		if (strchr(k_groups[i], a) != NULL && strchr(k_groups[i], b) != NULL) return true;
++	}
++	return false;
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------------------
++
++CFontSuggest &FontSuggest() {
++	static CFontSuggest instance;
++	return instance;
++}
++
++CFontSuggest::CFontSuggest() : _built(false) {
++}
++
++CFontSuggest::~CFontSuggest() {
++	Unload();
++}
++
++void CFontSuggest::Unload() {
++	for (size_t i = 0; i < _faces.size(); ++i) {
++		::RemoveFontResourceExW(ToWide(_faces[i].path).c_str(), FR_PRIVATE, 0);
++	}
++	_faces.clear();
++	_candidates.clear();
++	_pool.clear();
++	_votes_style.clear();
++	_votes_size.clear();
++	_built = false;
++}
++
++bool CFontSuggest::VerifyFace(const SFace &face) {
++	HDC screen = ::GetDC(NULL);
++	HDC dc = ::CreateCompatibleDC(screen);
++	bool ok = false;
++	if (dc != NULL) {
++		HFONT font = MakeFont(face.family, face.bold, face.italic, 16, true);
++		if (font != NULL) {
++			HGDIOBJ old_font = ::SelectObject(dc, font);
++			wchar_t name[LF_FACESIZE + 1] = { 0 };
++			if (::GetTextFaceW(dc, LF_FACESIZE, name) > 0) {
++				ok = (_wcsicmp(name, face.family.c_str()) == 0);
++			}
++			::SelectObject(dc, old_font);
++			::DeleteObject(font);
++		}
++		::DeleteDC(dc);
++	}
++	::ReleaseDC(NULL, screen);
++	return ok;
++}
++
++int CFontSuggest::LoadFiles(const std::vector<std::string> &paths, std::string *report) {
++	Unload();
++	_requested = paths;
++	std::string text;
++	for (size_t i = 0; i < paths.size(); ++i) {
++		SFace face;
++		face.path = paths[i];
++		face.title = FileTitle(paths[i]);
++		face.bold = face.italic = false;
++		std::wstring style;
++		if (!ReadFontNames(paths[i], &face.family, &style)) {
++			text += face.title + ": not a readable ttf / otf file\n";
++			continue;
++		}
++		if (face.family.size() >= (size_t)LF_FACESIZE) {
++			text += face.title + ": font name too long for GDI\n";
++			continue;
++		}
++		face.bold = ContainsNoCase(style, L"bold");
++		face.italic = ContainsNoCase(style, L"italic") || ContainsNoCase(style, L"oblique");
++		if (::AddFontResourceExW(ToWide(paths[i]).c_str(), FR_PRIVATE, 0) <= 0) {
++			text += face.title + ": Windows could not load it\n";
++			continue;
++		}
++		if (!VerifyFace(face)) {
++			::RemoveFontResourceExW(ToWide(paths[i]).c_str(), FR_PRIVATE, 0);
++			text += face.title + ": Windows does not use it as '" + ToAnsi(face.family) + "'\n";
++			continue;
++		}
++		text += face.title + ": loaded as '" + ToAnsi(face.family) + "'"
++			+ (face.bold ? " bold" : "") + (face.italic ? " italic" : "") + "\n";
++		_faces.push_back(face);
++	}
++	if (report != NULL) *report = text;
++	return (int)_faces.size();
++}
++
++void CFontSuggest::AddCandidate(char ch, int style_id, int width, int height,
++	const std::vector<unsigned int> &columns) {
++	SCandidate candidate;
++	candidate.ch = ch;
++	candidate.width = (unsigned char)width;
++	candidate.height = (unsigned char)height;
++	candidate.style_id = style_id;
++	candidate.offset = _pool.size();
++	_pool.insert(_pool.end(), columns.begin(), columns.end());
++	_candidates.push_back(candidate);
++}
++
++void CFontSuggest::EnsureBuilt() {
++	if (_built) return;
++	HCURSOR old_cursor = ::SetCursor(::LoadCursor(NULL, IDC_WAIT));
++	Build();
++	::SetCursor(old_cursor);
++}
++
++void CFontSuggest::Build() {
++	_candidates.clear();
++	_pool.clear();
++	_built = true;
++	if (_faces.empty()) return;
++
++	HDC screen = ::GetDC(NULL);
++	HDC dc = ::CreateCompatibleDC(screen);
++	if (dc == NULL) {
++		::ReleaseDC(NULL, screen);
++		return;
++	}
++	::SetBkMode(dc, TRANSPARENT);
++	::SetTextColor(dc, RGB(0, 0, 0));
++	::SetTextAlign(dc, TA_TOP | TA_LEFT);
++
++	// The characters that can end up in a font of the tablemap (ANSI code page)
++	std::vector<std::pair<char, wchar_t> > all_chars;
++	for (int c = 33; c <= 126; ++c) all_chars.push_back(std::make_pair((char)c, (wchar_t)c));
++	for (int c = 128; c <= 255; ++c) {
++		const char ansi = (char)c;
++		wchar_t wide = 0;
++		if (::MultiByteToWideChar(CP_ACP, 0, &ansi, 1, &wide, 1) == 1 && wide >= 0x00A1) {
++			all_chars.push_back(std::make_pair(ansi, wide));
++		}
++	}
++
++	for (size_t face_index = 0; face_index < _faces.size(); ++face_index) {
++		const SFace &face = _faces[face_index];
++
++		// Only the characters the font really has (no replacement by another font)
++		std::vector<std::pair<char, wchar_t> > chars;
++		{
++			HFONT probe = MakeFont(face.family, face.bold, face.italic, 16, true);
++			HGDIOBJ old_font = ::SelectObject(dc, probe);
++			for (size_t i = 0; i < all_chars.size(); ++i) {
++				WORD glyph_index = 0xFFFF;
++				const wchar_t wide = all_chars[i].second;
++				if (::GetGlyphIndicesW(dc, &wide, 1, &glyph_index, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR
++					&& glyph_index != 0xFFFF) {
++					chars.push_back(all_chars[i]);
++				}
++			}
++			::SelectObject(dc, old_font);
++			::DeleteObject(probe);
++		}
++
++		for (int px = kMinPixelSize; px <= kMaxPixelSize; ++px) {
++			const int cell_width = (px * 3) / 2 + 12;
++			const int cell_height = px * 2 + 8;
++			BITMAPINFO info;
++			ZeroMemory(&info, sizeof(info));
++			info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++			info.bmiHeader.biWidth = cell_width;
++			info.bmiHeader.biHeight = -cell_height;		// top-down
++			info.bmiHeader.biPlanes = 1;
++			info.bmiHeader.biBitCount = 32;
++			info.bmiHeader.biCompression = BI_RGB;
++			void *bits = NULL;
++			HBITMAP bitmap = ::CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
++			if (bitmap == NULL || bits == NULL) {
++				if (bitmap != NULL) ::DeleteObject(bitmap);
++				continue;
++			}
++			HGDIOBJ old_bitmap = ::SelectObject(dc, bitmap);
++			HFONT font_aliased = MakeFont(face.family, face.bold, face.italic, px, false);
++			HFONT font_smooth = MakeFont(face.family, face.bold, face.italic, px, true);
++			const size_t bytes = (size_t)cell_width * cell_height * 4;
++
++			for (size_t i = 0; i < chars.size(); ++i) {
++				std::vector<std::vector<unsigned int> > seen;
++				std::vector<unsigned int> columns;
++				int width = 0, height = 0;
++				const int style_base = (int)face_index * 1000 + px * 10;
++
++				// variant 0: aliased
++				RenderChar(dc, font_aliased, chars[i].second, bits, bytes);
++				if (ExtractGlyph((const unsigned char *)bits, cell_width, cell_height, kSmoothThreshold[0],
++					&columns, &width, &height) && IsNewShape(&seen, width, height, columns)) {
++					AddCandidate(chars[i].first, style_base + 0, width, height, columns);
++				}
++				// variants 1..3: anti-aliased, three thresholds
++				RenderChar(dc, font_smooth, chars[i].second, bits, bytes);
++				for (int variant = 1; variant < kVariantsPerSize; ++variant) {
++					if (ExtractGlyph((const unsigned char *)bits, cell_width, cell_height, kSmoothThreshold[variant],
++						&columns, &width, &height) && IsNewShape(&seen, width, height, columns)) {
++						AddCandidate(chars[i].first, style_base + variant, width, height, columns);
++					}
++				}
++			}
++
++			::SelectObject(dc, ::GetStockObject(SYSTEM_FONT));
++			::DeleteObject(font_aliased);
++			::DeleteObject(font_smooth);
++			::SelectObject(dc, old_bitmap);
++			::DeleteObject(bitmap);
++		}
++	}
++	::DeleteDC(dc);
++	::ReleaseDC(NULL, screen);
++}
++
++void CFontSuggest::Vote(int group, int style_id) {
++	if (style_id < 0) return;
++	_votes_style[std::make_pair(group, style_id)]++;
++	_votes_size[std::make_pair(group, style_id / 10)]++;
++}
++
++SFontMatch CFontSuggest::Match(const unsigned int *columns, int column_count, bool prefer_numeric, int group) {
++	SFontMatch result;
++	if (_faces.empty() || columns == NULL) return result;
++	EnsureBuilt();
++	if (_candidates.empty()) return result;
++
++	// The unknown glyph, normalised like the candidates:
++	// no empty columns at the edges, lowest pixel row = bit 0
++	const int count = std::min(column_count, kMaxGlyphSide);
++	int first = 0, last = count - 1;
++	while (first <= last && columns[first] == 0) first++;
++	while (last >= first && columns[last] == 0) last--;
++	if (first > last) return result;
++	unsigned int all_pixels = 0;
++	for (int i = first; i <= last; ++i) all_pixels |= columns[i];
++	if (all_pixels == 0) return result;
++	int lowest = 0, highest = 31;
++	while (((all_pixels >> lowest) & 1u) == 0) lowest++;
++	while (((all_pixels >> highest) & 1u) == 0) highest--;
++	const int glyph_width = last - first + 1;
++	const int glyph_height = highest - lowest + 1;
++	unsigned int glyph[kMaxGlyphSide + 1];
++	for (int i = 0; i < glyph_width; ++i) glyph[i] = columns[first + i] >> lowest;
++
++	double best_score[256];
++	int best_style[256];
++	for (int i = 0; i < 256; ++i) { best_score[i] = -1.0; best_style[i] = -1; }
++
++	for (size_t k = 0; k < _candidates.size(); ++k) {
++		const SCandidate &candidate = _candidates[k];
++		if (abs((int)candidate.width - glyph_width) > 2 || abs((int)candidate.height - glyph_height) > 2) continue;
++		const unsigned int *shape = &_pool[candidate.offset];
++		double score = 0.0;
++		for (int dx = -1; dx <= 1; ++dx) {
++			for (int dy = -1; dy <= 1; ++dy) {
++				const double value = Overlap(glyph, glyph_width, shape, candidate.width, dx, dy)
++					- 0.01 * (abs(dx) + abs(dy));
++				if (value > score) score = value;
++			}
++		}
++		if (prefer_numeric && !IsNumericChar(candidate.ch)) score -= 0.06;
++		// The style the user confirmed before in this font group
++		std::map<std::pair<int, int>, int>::const_iterator exact = _votes_style.find(std::make_pair(group, candidate.style_id));
++		std::map<std::pair<int, int>, int>::const_iterator loose = _votes_size.find(std::make_pair(group, candidate.style_id / 10));
++		const double bonus = 0.015 * (exact != _votes_style.end() ? exact->second : 0)
++			+ 0.010 * (loose != _votes_size.end() ? loose->second : 0);
++		score += std::min(0.10, bonus);
++
++		const int index = (unsigned char)candidate.ch;
++		if (score > best_score[index]) {
++			best_score[index] = score;
++			best_style[index] = candidate.style_id;
++		}
++	}
++
++	std::vector<std::pair<double, int> > ranking;		// (score, character), best first
++	for (int i = 0; i < 256; ++i) {
++		if (best_score[i] >= 0.0) ranking.push_back(std::make_pair(best_score[i], i));
++	}
++	if (ranking.empty()) return result;
++	std::sort(ranking.begin(), ranking.end(), std::greater<std::pair<double, int> >());
++	const int best = ranking[0].second;
++	const int second = ranking.size() > 1 ? ranking[1].second : -1;
++	for (size_t i = 0; i < ranking.size() && i < 6; ++i) {
++		SFontChoice choice;
++		choice.ch = (char)ranking[i].second;
++		choice.score = std::min(1.0, ranking[i].first);
++		choice.style_id = best_style[ranking[i].second];
++		result.top.push_back(choice);
++	}
++
++	result.found = true;
++	result.ch = (char)best;
++	result.score = std::min(1.0, best_score[best]);
++	result.style_id = best_style[best];
++	if (second >= 0) {
++		result.runner_up_ch = (char)second;
++		result.runner_up = std::min(1.0, best_score[second]);
++		const double margin = best_score[best] - best_score[second];
++		result.ambiguous = margin < 0.02 || (margin < 0.08 && AreLookalikes((char)best, (char)second));
++	}
++	const int face_index = result.style_id / 1000;
++	const int px = (result.style_id % 1000) / 10;
++	if (face_index >= 0 && face_index < (int)_faces.size()) {
++		char text[32];
++		sprintf_s(text, sizeof(text), " %dpx", px);
++		result.description = _faces[face_index].title + text;
++	}
++	return result;
++}
+diff --git a/OpenScrape/FontSuggest.h b/OpenScrape/FontSuggest.h
+new file mode 100644
+index 0000000..6909749
+--- /dev/null
++++ b/OpenScrape/FontSuggest.h
+@@ -0,0 +1,111 @@
++//******************************************************************************
++//
++// This file is part of the OpenHoldem project
++//    Source code:           https://github.com/OpenHoldem/openholdembot/
++//    Forums:                http://www.maxinmontreal.com/forums/index.php
++//    Licensed under GPL v3: http://www.gnu.org/licenses/gpl.html
++//
++//******************************************************************************
++//
++// Purpose: Suggests the character of an unknown glyph (batch fonts) from the
++//   font files (ttf / otf) of the poker client.
++//
++//   The characters of all loaded font files are rendered with GDI at many
++//   pixel sizes (aliased and anti-aliased with several thresholds) and
++//   converted to the same representation as the fonts of the tablemap:
++//   one 32 bit value per pixel column, the lowest pixel row is bit 0.
++//   An unknown glyph is compared with all of them (overlap of the pixels,
++//   small shifts allowed) and the best character is suggested.
++//
++//   Nothing in here is added to the tablemap: it only helps to type the
++//   right character, the user still has to accept it.
++//
++//   No MFC in this file (plain Win32 + STL).
++//
++//******************************************************************************
++
++#ifndef INC_FONTSUGGEST_H
++#define INC_FONTSUGGEST_H
++
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++struct SFontChoice {
++	char		ch;
++	double		score;
++	int			style_id;		// font file + pixel size + rendering, see Vote()
++};
++
++struct SFontMatch {
++	bool		found;			// at least one candidate of a similar size
++	char		ch;				// best character (ANSI)
++	double		score;			// 0..1 (1 = identical pixels)
++	char		runner_up_ch;	// best score of a DIFFERENT character (0 = none)
++	double		runner_up;
++	bool		ambiguous;		// the runner-up is (nearly) as good, or a look-alike (o O 0, l 1 I ...)
++	int			style_id;		// style of the best character
++	std::string	description;	// "Roboto-Regular 14px"
++	std::vector<SFontChoice> top;	// the best characters (best first), to learn from what the user types
++	SFontMatch() : found(false), ch(0), score(0.0), runner_up_ch(0), runner_up(0.0), ambiguous(false), style_id(-1) {}
++};
++
++class CFontSuggest {
++public:
++	CFontSuggest();
++	~CFontSuggest();
++
++	// Replaces the loaded fonts. Fonts are only loaded for this process
++	// (FR_PRIVATE), nothing gets installed. Returns the number of usable files.
++	// "report" (optional) gets one line per file: loaded or why not.
++	int LoadFiles(const std::vector<std::string> &paths, std::string *report);
++
++	int FontCount() const { return (int)_faces.size(); }
++	// The files that were asked for (also the ones that could not be loaded)
++	const std::vector<std::string> &RequestedFiles() const { return _requested; }
++
++	// The comparison. column_count / columns as in STablemapFont (x_count / x).
++	// "prefer_numeric": balance, bet, pot regions - digits and money symbols win
++	// ties against letters. "group": font group t0..t9, used for Vote().
++	// The first call after LoadFiles() renders the characters (takes a few seconds).
++	SFontMatch Match(const unsigned int *columns, int column_count, bool prefer_numeric, int group);
++
++	// The user accepted the suggestion: the same font file, size and rendering
++	// get a small bonus for the following glyphs of that font group.
++	void Vote(int group, int style_id);
++
++private:
++	struct SFace {
++		std::string		path;
++		std::string		title;		// file name without folder and extension
++		std::wstring	family;		// name known by GDI
++		bool			bold;
++		bool			italic;
++	};
++	struct SCandidate {
++		char			ch;
++		unsigned char	width;		// pixel columns (1..31)
++		unsigned char	height;		// pixel rows (1..31)
++		int				style_id;
++		size_t			offset;		// first of "width" columns in _pool
++	};
++
++	void Unload();
++	void EnsureBuilt();
++	void Build();
++	void AddCandidate(char ch, int style_id, int width, int height, const std::vector<unsigned int> &columns);
++	bool VerifyFace(const SFace &face);
++
++	std::vector<SFace>				_faces;
++	std::vector<std::string>		_requested;
++	std::vector<SCandidate>			_candidates;
++	std::vector<unsigned int>		_pool;
++	bool							_built;
++	std::map<std::pair<int, int>, int>	_votes_style;		// (group, style_id)
++	std::map<std::pair<int, int>, int>	_votes_size;		// (group, style_id / 10)
++};
++
++CFontSuggest &FontSuggest();
++
++#endif // INC_FONTSUGGEST_H
+diff --git a/OpenScrape/OpenScrape.rc b/OpenScrape/OpenScrape.rc
+index dabc0ac..150cdff 100644
+--- a/OpenScrape/OpenScrape.rc
++++ b/OpenScrape/OpenScrape.rc
+@@ -389,7 +389,7 @@ BEGIN
+     PUSHBUTTON      "Sort",IDC_SORT,85,36,41,14
+ END
+ 
+-IDD_BATCH_FONTS DIALOGEX 0, 0, 240, 286
++IDD_BATCH_FONTS DIALOGEX 0, 0, 240, 316
+ STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU
+ CAPTION "Batch: complete fonts"
+ FONT 8, "MS Shell Dlg", 400, 0, 0x1
+@@ -407,13 +407,19 @@ BEGIN
+     EDITTEXT        IDC_BATCH_OCR_THRESHOLD,157,219,24,12,ES_AUTOHSCROLL | ES_NUMBER
+     LTEXT           "Min %:",-1,186,221,22,8
+     EDITTEXT        IDC_BATCH_OCR_MINCONF,209,219,24,12,ES_AUTOHSCROLL | ES_NUMBER
+-    LTEXT           "",IDC_BATCH_OCR_RESULT,7,236,226,10
+-    LTEXT           "",IDC_BATCH_PROGRESS,7,250,226,10
+-    DEFPUSHBUTTON   "Accept (Enter)",IDOK,7,267,58,14
+-    PUSHBUTTON      "Skip (Space)",IDC_BATCH_SKIP,69,267,50,14
+-    PUSHBUTTON      "Back (PgUp)",IDC_BATCH_BACK,123,267,44,14
+-    PUSHBUTTON      "Finish",IDC_BATCH_FINISH,171,267,30,14
+-    PUSHBUTTON      "Cancel",IDCANCEL,205,267,28,14
++    CONTROL         "Suggest with fonts",IDC_BATCH_TTF_ENABLE,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,7,238,76,10
++    PUSHBUTTON      "Fonts...",IDC_BATCH_TTF_FILES,86,236,50,14
++    LTEXT           "",IDC_BATCH_TTF_INFO,142,239,42,8
++    LTEXT           "Min %:",-1,186,239,22,8
++    EDITTEXT        IDC_BATCH_TTF_MINSCORE,209,236,24,12,ES_AUTOHSCROLL | ES_NUMBER
++    LTEXT           "",IDC_BATCH_TTF_RESULT,7,254,226,10
++    LTEXT           "",IDC_BATCH_OCR_RESULT,7,266,226,10
++    LTEXT           "",IDC_BATCH_PROGRESS,7,280,226,10
++    DEFPUSHBUTTON   "Accept (Enter)",IDOK,7,297,58,14
++    PUSHBUTTON      "Skip (Space)",IDC_BATCH_SKIP,69,297,50,14
++    PUSHBUTTON      "Back (PgUp)",IDC_BATCH_BACK,123,297,44,14
++    PUSHBUTTON      "Finish",IDC_BATCH_FINISH,171,297,30,14
++    PUSHBUTTON      "Cancel",IDCANCEL,205,297,28,14
+ END
+ 
+ IDD_BATCH_FILTER DIALOGEX 0, 0, 200, 150
+diff --git a/OpenScrape/OpenScrape.vcxproj b/OpenScrape/OpenScrape.vcxproj
+index 5bc7151..f73ada0 100644
+--- a/OpenScrape/OpenScrape.vcxproj
++++ b/OpenScrape/OpenScrape.vcxproj
+@@ -176,6 +176,7 @@
+     <ClCompile Include="DialogCopyRegion.cpp" />
+     <ClCompile Include="DialogEdit.cpp" />
+     <ClCompile Include="BatchFonts.cpp" />
++    <ClCompile Include="FontSuggest.cpp" />
+     <ClCompile Include="DialogEditFont.cpp" />
+     <ClCompile Include="DialogEditGrHashPoints.cpp" />
+     <ClCompile Include="DialogEditHashPoint.cpp" />
+@@ -227,6 +228,7 @@
+     <ClInclude Include="DialogCopyRegion.h" />
+     <ClInclude Include="DialogEdit.h" />
+     <ClInclude Include="BatchFonts.h" />
++    <ClInclude Include="FontSuggest.h" />
+     <ClInclude Include="DialogEditFont.h" />
+     <ClInclude Include="DialogEditGrHashPoints.h" />
+     <ClInclude Include="DialogEditHashPoint.h" />
+diff --git a/OpenScrape/OpenScrape.vcxproj.filters b/OpenScrape/OpenScrape.vcxproj.filters
+index 879e8c6..3f531e1 100644
+--- a/OpenScrape/OpenScrape.vcxproj.filters
++++ b/OpenScrape/OpenScrape.vcxproj.filters
+@@ -48,6 +48,9 @@
+     <ClCompile Include="BatchFonts.cpp">
+       <Filter>Source Files</Filter>
+     </ClCompile>
++    <ClCompile Include="FontSuggest.cpp">
++      <Filter>Source Files</Filter>
++    </ClCompile>
+     <ClCompile Include="DialogEditFont.cpp">
+       <Filter>Source Files</Filter>
+     </ClCompile>
+@@ -164,6 +167,9 @@
+     <ClInclude Include="BatchFonts.h">
+       <Filter>Header Files</Filter>
+     </ClInclude>
++    <ClInclude Include="FontSuggest.h">
++      <Filter>Header Files</Filter>
++    </ClInclude>
+     <ClInclude Include="DialogEditFont.h">
+       <Filter>Header Files</Filter>
+     </ClInclude>
+diff --git a/OpenScrape/resource.h b/OpenScrape/resource.h
+index eeada3a..47f7cbe 100644
+--- a/OpenScrape/resource.h
++++ b/OpenScrape/resource.h
+@@ -166,6 +166,11 @@
+ #define IDC_BATCH_OCR_THRESHOLD         1127
+ #define IDC_BATCH_OCR_MINCONF           1128
+ #define IDC_BATCH_OCR_RESULT            1129
++#define IDC_BATCH_TTF_ENABLE            1138
++#define IDC_BATCH_TTF_FILES             1139
++#define IDC_BATCH_TTF_MINSCORE          1140
++#define IDC_BATCH_TTF_INFO              1141
++#define IDC_BATCH_TTF_RESULT            1142
+ #define ID_EDIT_BATCHFONTS              32796
+ 
+ // Next default values for new objects
+@@ -174,7 +179,7 @@
+ #ifndef APSTUDIO_READONLY_SYMBOLS
+ #define _APS_NEXT_RESOURCE_VALUE        155
+ #define _APS_NEXT_COMMAND_VALUE         32797
+-#define _APS_NEXT_CONTROL_VALUE         1138
++#define _APS_NEXT_CONTROL_VALUE         1143
+ #define _APS_NEXT_SYMED_VALUE           101
+ #endif
+ #endif
